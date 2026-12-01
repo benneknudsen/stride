@@ -15,6 +15,7 @@
 
 # mutation testing (Stryker json reporter output, see stryker.config.mjs)
 /reports/
+.stryker-tmp/
 
 # playwright
 /test-results/

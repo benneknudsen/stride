@@ -4,7 +4,7 @@
 // script mutates only the production files a diff touches. The selection is a
 // pure function and the runner is injectable so the tests can prove that an
 // empty selection (`no eligible files`) and `--dry-run` never start Stryker.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -56,13 +56,40 @@ export function readUntrackedFiles() {
 
 const STRYKER_TIMEOUT_MS = 900_000;
 
-function spawnStryker({ env }) {
-  return spawnSync("npx", ["stryker", "run"], {
+function spawnStryker({ env, onSpawn }) {
+  // Spawn asynchronously, detached into its own process group. spawnSync would
+  // block the event loop, so no signal handler could run while Stryker was
+  // active and Ctrl-C would only kill this wrapper.
+  const child = spawn("npx", ["stryker", "run"], {
     env,
     stdio: "inherit",
-    timeout: STRYKER_TIMEOUT_MS,
+    detached: true,
     shell: process.platform === "win32",
   });
+  if (child.pid) onSpawn(child.pid);
+  return new Promise((resolve) => {
+    child.once("exit", (status, signal) => resolve({ status, signal }));
+    child.once("error", (error) => resolve({ status: null, error }));
+  });
+}
+
+/**
+ * Kill the child's whole process group, not just the direct `npx` child, so a
+ * timeout or a SIGINT/SIGTERM handled by this wrapper does not leave Stryker's
+ * node process running as an orphan. Returns false when the group is already
+ * gone instead of throwing.
+ * @param {number} pid
+ * @param {(pid: number, signal: string) => void} [kill]
+ * @returns {boolean}
+ */
+export function killProcessGroup(pid, kill = (target, signal) => process.kill(target, signal)) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    kill(process.platform === "win32" ? pid : -pid, "SIGKILL");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -71,16 +98,25 @@ function spawnStryker({ env }) {
  * @param {string[]} [options.files] Precomputed changed files (tests inject this).
  * @param {string[]} [options.untrackedFiles] Precomputed untracked files (tests inject this).
  * @param {boolean} [options.dryRun]
- * @param {(payload: { files: string[], env: NodeJS.ProcessEnv, command: string }) => unknown} [options.runner]
+ * @param {(payload: { files: string[], env: NodeJS.ProcessEnv, command: string, onSpawn: (pid: number) => void }) => unknown} [options.runner]
+ * @param {(pid: number) => void} [options.killer]
  * @param {(message: string) => void} [options.log]
+ * @param {number} [options.timeoutMs]
+ * @param {(code: number) => void} [options.exit]
+ * @param {{ on: Function, off: Function }} [options.signals]
+ * @returns {Promise<{ files: string[], exitCode: number, command: string | null }>}
  */
-export function runMutationTesting({
+export async function runMutationTesting({
   base = DEFAULT_BASE,
   files,
   untrackedFiles,
   dryRun = false,
   runner = spawnStryker,
+  killer = killProcessGroup,
   log = (message) => console.log(message),
+  timeoutMs = STRYKER_TIMEOUT_MS,
+  exit = (code) => process.exit(code),
+  signals = process,
 } = {}) {
   const changedFiles = files ?? readGitDiff(base);
   // When tests inject the diff list they own the whole selection, so only reach
@@ -103,18 +139,63 @@ export function runMutationTesting({
     return { files: eligible, exitCode: 0, command };
   }
 
-  const result = runner({ files: eligible, env, command });
+  let childPid = null;
+  const onSpawn = (pid) => {
+    childPid = Number.isInteger(pid) && pid > 0 ? pid : null;
+  };
+
+  const result = await new Promise((resolve) => {
+    let settled = false;
+    let timer;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signals.off("SIGINT", onSigint);
+      signals.off("SIGTERM", onSigterm);
+    };
+
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    const stop = (signal, code) => {
+      if (settled) return;
+      if (childPid) killer(childPid);
+      finish({ status: null, signal });
+      exit(code);
+    };
+
+    const onSigint = () => stop("SIGINT", 130);
+    const onSigterm = () => stop("SIGTERM", 143);
+    const onTimeout = () => stop("SIGKILL", 1);
+
+    signals.on("SIGINT", onSigint);
+    signals.on("SIGTERM", onSigterm);
+    timer = setTimeout(onTimeout, timeoutMs);
+
+    (async () => {
+      try {
+        finish(await runner({ files: eligible, env, command, onSpawn }));
+      } catch (error) {
+        finish({ status: null, error });
+      }
+    })();
+  });
+
   return { files: eligible, exitCode: result?.status ?? 1, command };
 }
 
-function main(argv) {
+async function main(argv) {
   const dryRun = argv.includes("--dry-run");
   const base = argv.find((argument) => !argument.startsWith("--")) ?? DEFAULT_BASE;
-  const { exitCode } = runMutationTesting({ base, dryRun });
+  const { exitCode } = await runMutationTesting({ base, dryRun });
   process.exitCode = exitCode;
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (invokedPath === fileURLToPath(import.meta.url)) {
-  main(process.argv.slice(2));
+  await main(process.argv.slice(2));
 }

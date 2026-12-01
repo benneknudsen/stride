@@ -3,9 +3,19 @@
 // daily loop, and running it against files with no covering test only produces
 // noise. These tests pin the selection rules and the two paths that must never
 // start Stryker: an empty eligible list and `--dry-run`.
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ORIGINAL_STRYKER_MUTATE = process.env.STRYKER_MUTATE;
+
+describe("gitignore", () => {
+  it("ignores Stryker's temp directory so a killed run leaves nothing untracked", () => {
+    const result = spawnSync("git", ["check-ignore", "--quiet", ".stryker-tmp/mutant.ts"]);
+
+    expect(result.status).toBe(0);
+  });
+});
 
 describe("selectMutationFiles", () => {
   it("keeps only .ts/.tsx production files under the eligible directories", async () => {
@@ -48,13 +58,43 @@ describe("selectMutationFiles", () => {
   });
 });
 
+describe("killProcessGroup", () => {
+  it("kills the whole process group with SIGKILL, not just the child pid", async () => {
+    const { killProcessGroup } = await import("@/scripts/mutation-diff.mjs");
+    const kill = vi.fn();
+
+    const killed = killProcessGroup(1234, kill);
+
+    expect(killed).toBe(true);
+    expect(kill).toHaveBeenCalledWith(-1234, "SIGKILL");
+  });
+
+  it("returns false instead of throwing when the process is already gone", async () => {
+    const { killProcessGroup } = await import("@/scripts/mutation-diff.mjs");
+    const kill = vi.fn(() => {
+      throw new Error("ESRCH");
+    });
+
+    expect(killProcessGroup(1234, kill)).toBe(false);
+    expect(kill).toHaveBeenCalledWith(-1234, "SIGKILL");
+  });
+
+  it("ignores an invalid pid without calling kill", async () => {
+    const { killProcessGroup } = await import("@/scripts/mutation-diff.mjs");
+    const kill = vi.fn();
+
+    expect(killProcessGroup(0, kill)).toBe(false);
+    expect(kill).not.toHaveBeenCalled();
+  });
+});
+
 describe("runMutationTesting", () => {
   it("exits 0 with `no eligible files` and never starts Stryker", async () => {
     const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
     const runner = vi.fn();
     const log = vi.fn();
 
-    const result = runMutationTesting({ files: [], runner, log });
+    const result = await runMutationTesting({ files: [], runner, log });
 
     expect(result.files).toEqual([]);
     expect(result.exitCode).toBe(0);
@@ -67,7 +107,7 @@ describe("runMutationTesting", () => {
     const runner = vi.fn();
     const log = vi.fn();
 
-    const result = runMutationTesting({
+    const result = await runMutationTesting({
       files: ["lib/a.ts", "app/b.tsx"],
       dryRun: true,
       runner,
@@ -87,7 +127,7 @@ describe("runMutationTesting", () => {
     const runner = vi.fn(() => ({ status: 0 }));
     const log = vi.fn();
 
-    const result = runMutationTesting({
+    const result = await runMutationTesting({
       files: ["lib/a.ts", "app/b.tsx"],
       runner,
       log,
@@ -107,7 +147,7 @@ describe("runMutationTesting", () => {
     const runner = vi.fn(() => ({ status: 0 }));
     const log = vi.fn();
 
-    const result = runMutationTesting({
+    const result = await runMutationTesting({
       files: ["lib/existing.ts"],
       untrackedFiles: ["lib/new-file.ts", "docs/unrelated.md"],
       runner,
@@ -129,23 +169,9 @@ describe("runMutationTesting", () => {
     const runner = vi.fn(() => ({ status: 1 }));
     const log = vi.fn();
 
-    const result = runMutationTesting({ files: ["lib/a.ts"], runner, log });
+    const result = await runMutationTesting({ files: ["lib/a.ts"], runner, log });
 
     expect(result.exitCode).toBe(1);
-  });
-
-  it("returns a non-zero exit code when the runner times out without a status", async () => {
-    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
-    const runner = vi.fn(() => ({
-      status: null,
-      signal: "SIGTERM",
-      error: new Error("ETIMEDOUT"),
-    }));
-    const log = vi.fn();
-
-    const result = runMutationTesting({ files: ["lib/a.ts"], runner, log });
-
-    expect(result.exitCode).not.toBe(0);
   });
 
   it("returns a non-zero exit code when the runner fails with an error and no status", async () => {
@@ -153,9 +179,112 @@ describe("runMutationTesting", () => {
     const runner = vi.fn(() => ({ error: new Error("spawn ENOENT") }));
     const log = vi.fn();
 
-    const result = runMutationTesting({ files: ["lib/a.ts"], runner, log });
+    const result = await runMutationTesting({ files: ["lib/a.ts"], runner, log });
 
     expect(result.exitCode).not.toBe(0);
+  });
+
+  it("kills the child's process group and exits non-zero on timeout", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(({ onSpawn }) => {
+      onSpawn(1234);
+      return new Promise(() => {});
+    });
+    const killer = vi.fn();
+    const exit = vi.fn();
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: ["lib/a.ts"],
+      runner,
+      killer,
+      exit,
+      log,
+      timeoutMs: 10,
+    });
+
+    expect(killer).toHaveBeenCalledWith(1234);
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(result.exitCode).not.toBe(0);
+  });
+
+  it("kills the child's process group and exits non-zero on SIGINT", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const signals = new EventEmitter();
+    const runner = vi.fn(({ onSpawn }) => {
+      onSpawn(1234);
+      return new Promise(() => {});
+    });
+    const killer = vi.fn();
+    const exit = vi.fn();
+    const log = vi.fn();
+
+    const pending = runMutationTesting({
+      files: ["lib/a.ts"],
+      runner,
+      killer,
+      exit,
+      log,
+      signals,
+    });
+    signals.emit("SIGINT");
+    const result = await pending;
+
+    expect(killer).toHaveBeenCalledWith(1234);
+    expect(exit).toHaveBeenCalledWith(130);
+    expect(result.exitCode).not.toBe(0);
+  });
+
+  it("kills the child's process group and exits non-zero on SIGTERM", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const signals = new EventEmitter();
+    const runner = vi.fn(({ onSpawn }) => {
+      onSpawn(1234);
+      return new Promise(() => {});
+    });
+    const killer = vi.fn();
+    const exit = vi.fn();
+    const log = vi.fn();
+
+    const pending = runMutationTesting({
+      files: ["lib/a.ts"],
+      runner,
+      killer,
+      exit,
+      log,
+      signals,
+    });
+    signals.emit("SIGTERM");
+    const result = await pending;
+
+    expect(killer).toHaveBeenCalledWith(1234);
+    expect(exit).toHaveBeenCalledWith(143);
+    expect(result.exitCode).not.toBe(0);
+  });
+
+  it("does not call the killer or exit on a clean run", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const signals = new EventEmitter();
+    const runner = vi.fn(({ onSpawn }) => {
+      onSpawn(1234);
+      return { status: 0 };
+    });
+    const killer = vi.fn();
+    const exit = vi.fn();
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: ["lib/a.ts"],
+      runner,
+      killer,
+      exit,
+      log,
+      signals,
+    });
+
+    expect(killer).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+    expect(result.exitCode).toBe(0);
   });
 });
 
