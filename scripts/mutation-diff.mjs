@@ -5,12 +5,27 @@
 // pure function and the runner is injectable so the tests can prove that an
 // empty selection (`no eligible files`) and `--dry-run` never start Stryker.
 import { execFileSync, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ELIGIBLE_DIRECTORIES = ["app", "components", "lib", "actions", "hooks"];
 const ELIGIBLE_EXTENSIONS = [".ts", ".tsx"];
 const DEFAULT_BASE = "origin/main";
+const MUTATION_REPORT_PATH = "reports/mutation/mutation.json";
+
+// A survivor only proves the new code is untested when it could hide a real
+// behaviour change. These mutators rewrite control flow or boolean logic, so a
+// survivor on a changed line means a branch this diff introduced is unverified.
+// Everything else (strings, numbers, method calls) is reported for information
+// but never blocks.
+export const HIGH_SIGNAL_MUTATORS = new Set([
+  "ConditionalExpression",
+  "EqualityOperator",
+  "LogicalOperator",
+  "BooleanLiteral",
+  "BlockStatement",
+]);
 
 function isEligible(filePath) {
   const normalized = filePath.replaceAll("\\", "/");
@@ -31,6 +46,174 @@ export function selectMutationFiles(changedFiles) {
     .map((file) => file.trim())
     .filter((file) => file.length > 0)
     .filter(isEligible);
+}
+
+/**
+ * Report keys and git paths both point at the repo root but spell it
+ * differently (`./lib/a.ts` vs `lib/a.ts`, `b/lib/a.ts` on patch headers).
+ * Normalise to a forward-slash path without a leading `./`.
+ * @param {string} filePath
+ * @returns {string}
+ */
+function normalizeFilePath(filePath) {
+  return filePath.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+}
+
+function parsePatchFilePath(rawPath) {
+  const withoutPrefix = rawPath.startsWith("b/") ? rawPath.slice(2) : rawPath;
+  return normalizeFilePath(withoutPrefix);
+}
+
+const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+
+/**
+ * Parse `git diff -U0` into the new-file line ranges the diff touches.
+ * A `+c,d` hunk covers lines `c` through `c + d - 1`; `d = 0` is a pure
+ * deletion, so it adds no interval and can never match a mutant.
+ * @param {string} diffText
+ * @returns {Map<string, Array<[number, number]>>}
+ */
+export function parseChangedLines(diffText) {
+  /** @type {Map<string, Array<[number, number]>>} */
+  const changedLines = new Map();
+  if (!diffText) return changedLines;
+
+  let currentFile = null;
+  for (const rawLine of diffText.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (line.startsWith("+++ ")) {
+      const patchPath = line.slice(4).trim();
+      currentFile = patchPath === "/dev/null" ? null : parsePatchFilePath(patchPath);
+      continue;
+    }
+
+    const hunk = HUNK_HEADER.exec(line);
+    if (!hunk || currentFile === null) continue;
+
+    const start = Number(hunk[1]);
+    const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
+    if (count === 0) continue;
+
+    const intervals = changedLines.get(currentFile) ?? [];
+    intervals.push([start, start + count - 1]);
+    changedLines.set(currentFile, intervals);
+  }
+
+  for (const intervals of changedLines.values()) {
+    intervals.sort((left, right) => left[0] - right[0]);
+  }
+  return changedLines;
+}
+
+function intervalsFor(changedLines, file) {
+  if (!changedLines) return undefined;
+  return changedLines instanceof Map ? changedLines.get(file) : changedLines[file];
+}
+
+function isOnChangedLine(intervals, line) {
+  if (!intervals) return false;
+  return intervals.some(([start, end]) => line >= start && line <= end);
+}
+
+function countSurvivors(report) {
+  let total = 0;
+  for (const file of Object.values(report?.files ?? {})) {
+    for (const mutant of file?.mutants ?? []) {
+      if (mutant.status === "Survived") total += 1;
+    }
+  }
+  return total;
+}
+
+/**
+ * Cross a Stryker json report with the line intervals this diff changed.
+ * Pure: no report file, git or Stryker access, so tests can pass fixtures.
+ * A mutant is *relevant* when it survived, its file was changed, and its start
+ * line falls inside one of that file's changed intervals. It *blocks* only when
+ * its mutator is in the high-signal set; every other survivor is informational.
+ * @param {object} options
+ * @param {{ files?: Record<string, { mutants?: Array<object> }> }} [options.report]
+ * @param {Map<string, Array<[number, number]>> | Record<string, Array<[number, number]>>} [options.changedLines]
+ * @returns {{
+ *   survivors: Array<object>,
+ *   relevant: Array<object>,
+ *   blocking: Array<object>,
+ *   exitCode: number,
+ * }}
+ */
+export function evaluateSurvivors({ report, changedLines } = {}) {
+  const survivors = [];
+
+  for (const [fileKey, fileReport] of Object.entries(report?.files ?? {})) {
+    const file = normalizeFilePath(fileKey);
+    const intervals = intervalsFor(changedLines, file);
+
+    for (const mutant of fileReport?.mutants ?? []) {
+      if (mutant.status !== "Survived") continue;
+
+      const line = mutant.location?.start?.line;
+      if (!Number.isInteger(line)) continue;
+
+      const relevant = isOnChangedLine(intervals, line);
+      const highSignal = HIGH_SIGNAL_MUTATORS.has(mutant.mutatorName);
+      survivors.push({
+        file,
+        line,
+        mutatorName: mutant.mutatorName,
+        relevant,
+        blocking: relevant && highSignal,
+      });
+    }
+  }
+
+  const relevant = survivors.filter((survivor) => survivor.relevant);
+  relevant.sort((left, right) => left.file.localeCompare(right.file) || left.line - right.line);
+  const blocking = relevant.filter((survivor) => survivor.blocking);
+
+  return {
+    survivors,
+    relevant,
+    blocking,
+    exitCode: blocking.length > 0 ? 1 : 0,
+  };
+}
+
+/**
+ * @param {{ survivors: Array<object>, relevant: Array<object> }} evaluation
+ * @returns {string}
+ */
+export function formatMutationSummary({ survivors, relevant }) {
+  const lines = [
+    `Mutation survivors: ${survivors.length} total, ${relevant.length} relevant to this diff`,
+  ];
+  const sorted = [...survivors].sort(
+    (left, right) => left.file.localeCompare(right.file) || left.line - right.line
+  );
+  for (const survivor of sorted) {
+    const marker = survivor.blocking ? "BLOCKING" : "informational";
+    lines.push(`${survivor.file}:${survivor.line} — ${survivor.mutatorName} ${marker}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * @param {string} reportPath
+ * @returns {{ files: Record<string, { mutants?: Array<object> }> }}
+ */
+export function readMutationReport(reportPath = MUTATION_REPORT_PATH) {
+  try {
+    return JSON.parse(readFileSync(reportPath, "utf8"));
+  } catch {
+    return { files: {} };
+  }
+}
+
+/**
+ * @param {string} base
+ * @returns {string}
+ */
+export function readUnifiedDiff(base) {
+  return execFileSync("git", ["diff", "-U0", base], { encoding: "utf8" });
 }
 
 /**
@@ -104,6 +287,11 @@ export function killProcessGroup(pid, kill = (target, signal) => process.kill(ta
  * @param {number} [options.timeoutMs]
  * @param {(code: number) => void} [options.exit]
  * @param {{ on: Function, off: Function }} [options.signals]
+ * @param {string} [options.reportPath]
+ * @param {{ files?: Record<string, { mutants?: Array<object> }> }} [options.report] Precomputed report (tests inject this).
+ * @param {Map<string, Array<[number, number]>> | Record<string, Array<[number, number]>>} [options.changedLines] Precomputed changed lines (tests inject this).
+ * @param {(reportPath: string) => { files?: Record<string, { mutants?: Array<object> }> }} [options.readReport]
+ * @param {(base: string) => string} [options.readDiff]
  * @returns {Promise<{ files: string[], exitCode: number, command: string | null }>}
  */
 export async function runMutationTesting({
@@ -117,6 +305,11 @@ export async function runMutationTesting({
   timeoutMs = STRYKER_TIMEOUT_MS,
   exit = (code) => process.exit(code),
   signals = process,
+  reportPath = MUTATION_REPORT_PATH,
+  report,
+  changedLines,
+  readReport = readMutationReport,
+  readDiff = readUnifiedDiff,
 } = {}) {
   const changedFiles = files ?? readGitDiff(base);
   // When tests inject the diff list they own the whole selection, so only reach
@@ -185,7 +378,19 @@ export async function runMutationTesting({
     })();
   });
 
-  return { files: eligible, exitCode: result?.status ?? 1, command };
+  const strykerExitCode = result?.status ?? 1;
+  const survivorsReport = report ?? readReport(reportPath);
+  const changedLineMap =
+    changedLines ??
+    (countSurvivors(survivorsReport) > 0 ? parseChangedLines(readDiff(base)) : new Map());
+  const evaluation = evaluateSurvivors({ report: survivorsReport, changedLines: changedLineMap });
+  log(formatMutationSummary(evaluation));
+
+  // A survivor only changes the exit code when it sits on a line this diff
+  // changed and belongs to the high-signal set. A failed Stryker run keeps its
+  // own code, as before.
+  const exitCode = strykerExitCode === 0 ? evaluation.exitCode : strykerExitCode;
+  return { files: eligible, exitCode, command };
 }
 
 async function main(argv) {

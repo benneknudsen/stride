@@ -343,3 +343,182 @@ describe("stryker.config.mjs", () => {
     expect(config.mutate).toEqual(["lib/a.ts", "app/b.tsx"]);
   });
 });
+
+type MutantFixture = {
+  file?: string;
+  line: number;
+  mutatorName: string;
+  status?: string;
+};
+
+function buildReport(mutants: MutantFixture[]) {
+  const files: Record<string, { mutants: Record<string, unknown>[] }> = {};
+  mutants.forEach((mutant, index) => {
+    const file = mutant.file ?? "lib/foo.ts";
+    const fileResult = files[file] ?? { mutants: [] };
+    fileResult.mutants.push({
+      id: String(index),
+      mutatorName: mutant.mutatorName,
+      status: mutant.status ?? "Survived",
+      location: {
+        start: { line: mutant.line, column: 0 },
+        end: { line: mutant.line, column: 1 },
+      },
+    });
+    files[file] = fileResult;
+  });
+  return { files };
+}
+
+function diffFor(file: string, hunks: string[]) {
+  return [`diff --git a/${file} b/${file}`, `--- a/${file}`, `+++ b/${file}`, ...hunks].join("\n");
+}
+
+describe("parseChangedLines", () => {
+  it("turns hunk headers into inclusive new-file intervals and ignores pure deletions", async () => {
+    const { parseChangedLines } = await import("@/scripts/mutation-diff.mjs");
+
+    const changed = parseChangedLines(
+      [
+        diffFor("lib/a.ts", ["@@ -10,4 +12,3 @@", " context", "@@ -30,2 +40,2 @@", " context"]),
+        diffFor("lib/deleted.ts", ["@@ -10,4 +12,0 @@"]),
+      ].join("\n")
+    );
+
+    expect(changed.get("lib/a.ts")).toEqual([
+      [12, 14],
+      [40, 41],
+    ]);
+    expect(changed.get("lib/deleted.ts") ?? []).toEqual([]);
+  });
+});
+
+describe("evaluateSurvivors", () => {
+  it("blocks on a surviving high-signal mutant on a changed line", async () => {
+    const { evaluateSurvivors, parseChangedLines, formatMutationSummary } = await import(
+      "@/scripts/mutation-diff.mjs"
+    );
+    const changedLines = parseChangedLines(
+      diffFor("lib/foo.ts", ["@@ -1,0 +10,2 @@", "+const a = 1;", "+const b = 2;"])
+    );
+
+    const evaluation = evaluateSurvivors({
+      report: buildReport([{ file: "./lib/foo.ts", line: 10, mutatorName: "EqualityOperator" }]),
+      changedLines,
+    });
+
+    expect(evaluation.exitCode).toBe(1);
+    expect(evaluation.relevant).toHaveLength(1);
+    expect(evaluation.blocking).toHaveLength(1);
+    expect(evaluation.relevant[0]).toMatchObject({
+      file: "lib/foo.ts",
+      line: 10,
+      blocking: true,
+    });
+    expect(formatMutationSummary(evaluation)).toContain(
+      "lib/foo.ts:10 — EqualityOperator BLOCKING"
+    );
+  });
+
+  it("reports a surviving high-signal mutant on an unchanged line as informational", async () => {
+    const { evaluateSurvivors, parseChangedLines, formatMutationSummary } = await import(
+      "@/scripts/mutation-diff.mjs"
+    );
+    const changedLines = parseChangedLines(diffFor("lib/foo.ts", ["@@ -1,0 +10,2 @@"]));
+
+    const evaluation = evaluateSurvivors({
+      report: buildReport([{ line: 50, mutatorName: "EqualityOperator" }]),
+      changedLines,
+    });
+
+    expect(evaluation.exitCode).toBe(0);
+    expect(evaluation.survivors).toHaveLength(1);
+    expect(evaluation.relevant).toHaveLength(0);
+    expect(evaluation.blocking).toHaveLength(0);
+    expect(formatMutationSummary(evaluation)).toContain(
+      "lib/foo.ts:50 — EqualityOperator informational"
+    );
+  });
+
+  it("never blocks on a changed line when the mutator is not high-signal", async () => {
+    const { evaluateSurvivors, parseChangedLines, formatMutationSummary } = await import(
+      "@/scripts/mutation-diff.mjs"
+    );
+    const changedLines = parseChangedLines(diffFor("lib/foo.ts", ["@@ -1,0 +10,2 @@"]));
+
+    const evaluation = evaluateSurvivors({
+      report: buildReport([{ line: 10, mutatorName: "StringLiteral" }]),
+      changedLines,
+    });
+
+    expect(evaluation.exitCode).toBe(0);
+    expect(evaluation.relevant).toHaveLength(1);
+    expect(evaluation.blocking).toHaveLength(0);
+    expect(formatMutationSummary(evaluation)).toContain(
+      "lib/foo.ts:10 — StringLiteral informational"
+    );
+  });
+
+  it("ignores mutants that did not survive, even on a changed line", async () => {
+    const { evaluateSurvivors, parseChangedLines } = await import("@/scripts/mutation-diff.mjs");
+    const changedLines = parseChangedLines(diffFor("lib/foo.ts", ["@@ -1,0 +10,2 @@"]));
+
+    const evaluation = evaluateSurvivors({
+      report: buildReport([{ line: 10, mutatorName: "EqualityOperator", status: "Killed" }]),
+      changedLines,
+    });
+
+    expect(evaluation.survivors).toHaveLength(0);
+    expect(evaluation.relevant).toHaveLength(0);
+    expect(evaluation.exitCode).toBe(0);
+  });
+
+  it("exits 0 when there are no relevant survivors", async () => {
+    const { evaluateSurvivors, parseChangedLines } = await import("@/scripts/mutation-diff.mjs");
+    const changedLines = parseChangedLines(diffFor("lib/foo.ts", ["@@ -1,0 +10,2 @@"]));
+
+    expect(evaluateSurvivors({ report: { files: {} }, changedLines }).exitCode).toBe(0);
+    expect(
+      evaluateSurvivors({
+        report: buildReport([{ line: 99, mutatorName: "EqualityOperator" }]),
+        changedLines,
+      }).exitCode
+    ).toBe(0);
+  });
+});
+
+describe("runMutationTesting mutation gate", () => {
+  it("returns exit 1 and logs BLOCKING when a high-signal survivor sits on a changed line", async () => {
+    const { runMutationTesting, parseChangedLines } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 0 }));
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: ["lib/foo.ts"],
+      runner,
+      log,
+      report: buildReport([{ line: 10, mutatorName: "EqualityOperator" }]),
+      changedLines: parseChangedLines(diffFor("lib/foo.ts", ["@@ -1,0 +10,2 @@"])),
+    });
+
+    expect(result.exitCode).toBe(1);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("Mutation survivors: 1 total, 1 relevant to this diff");
+    expect(output).toContain("lib/foo.ts:10 — EqualityOperator BLOCKING");
+  });
+
+  it("keeps Stryker's own failure code when the run itself failed", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 2 }));
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: ["lib/foo.ts"],
+      runner,
+      log,
+      report: { files: {} },
+    });
+
+    expect(result.exitCode).toBe(2);
+  });
+});
