@@ -15,8 +15,9 @@ describe("next.config images.remotePatterns", () => {
     expect(cloudfrontWildcards).toEqual([]);
   });
 
-  it("allows Strava's concrete avatar CloudFront host", () => {
-    expect(hostnames).toContain("dgtbsa32eaptv.cloudfront.net");
+  it("allows Strava's concrete avatar CloudFront host and drops the dead one", () => {
+    expect(hostnames).toContain("dgalywyr863hv.cloudfront.net");
+    expect(hostnames).not.toContain("dgtbsa32eaptv.cloudfront.net");
   });
 
   it("keeps the other Strava and Facebook avatar hosts", () => {
