@@ -5,6 +5,9 @@
 // start Stryker: an empty eligible list and `--dry-run`.
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ORIGINAL_STRYKER_MUTATE = process.env.STRYKER_MUTATE;
@@ -131,6 +134,7 @@ describe("runMutationTesting", () => {
       files: ["lib/a.ts", "app/b.tsx"],
       runner,
       log,
+      report: { files: {} },
     });
 
     expect(runner).toHaveBeenCalledTimes(1);
@@ -152,6 +156,7 @@ describe("runMutationTesting", () => {
       untrackedFiles: ["lib/new-file.ts", "docs/unrelated.md"],
       runner,
       log,
+      report: { files: {} },
     });
 
     expect(result.files).toEqual(["lib/existing.ts", "lib/new-file.ts"]);
@@ -280,6 +285,7 @@ describe("runMutationTesting", () => {
       exit,
       log,
       signals,
+      report: { files: {} },
     });
 
     expect(killer).not.toHaveBeenCalled();
@@ -520,5 +526,126 @@ describe("runMutationTesting mutation gate", () => {
     });
 
     expect(result.exitCode).toBe(2);
+  });
+});
+
+describe("mutation gate input integrity", () => {
+  it("exits 1 and names the path when a successful run's report cannot be read", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 0 }));
+    const log = vi.fn();
+    const reportPath = path.join(tmpdir(), "stride-missing-report-does-not-exist.json");
+
+    const result = await runMutationTesting({
+      files: ["lib/foo.ts"],
+      runner,
+      log,
+      reportPath,
+    });
+
+    expect(result.exitCode).toBe(1);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("mutation report unreadable");
+    expect(output).toContain(reportPath);
+  });
+
+  it("exits 1 instead of going silently green when the report is corrupt JSON", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 0 }));
+    const log = vi.fn();
+    const dir = mkdtempSync(path.join(tmpdir(), "stride-mutation-report-"));
+    const reportPath = path.join(dir, "mutation.json");
+    writeFileSync(reportPath, "{ this is not valid json", "utf8");
+
+    try {
+      const result = await runMutationTesting({
+        files: ["lib/foo.ts"],
+        runner,
+        log,
+        reportPath,
+      });
+
+      expect(result.exitCode).toBe(1);
+      const output = log.mock.calls.flat().join("\n");
+      expect(output).toContain("mutation report unreadable");
+      expect(output).toContain(reportPath);
+      expect(output).not.toContain("Mutation survivors");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never reads a stale report after Stryker failed and keeps its exit code", async () => {
+    const { runMutationTesting, parseChangedLines } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 2 }));
+    const log = vi.fn();
+    const readReport = vi.fn(() => buildReport([{ line: 10, mutatorName: "EqualityOperator" }]));
+
+    const result = await runMutationTesting({
+      files: ["lib/foo.ts"],
+      runner,
+      log,
+      readReport,
+      changedLines: parseChangedLines(diffFor("lib/foo.ts", ["@@ -1,0 +10,2 @@"])),
+    });
+
+    expect(result.exitCode).toBe(2);
+    expect(readReport).not.toHaveBeenCalled();
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("mutation run failed");
+    expect(output).not.toContain("BLOCKING");
+    expect(output).not.toContain("Mutation survivors");
+  });
+
+  it("exits 1 with a log line instead of throwing when git diff fails", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 0 }));
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: ["lib/foo.ts"],
+      runner,
+      log,
+      report: buildReport([{ line: 10, mutatorName: "EqualityOperator" }]),
+      readDiff: () => {
+        throw new Error("fatal: bad revision 'origin/main'");
+      },
+    });
+
+    expect(result.exitCode).toBe(1);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("mutation diff unreadable");
+    expect(output).toContain("git diff -U0 origin/main");
+    expect(output).toContain("fatal: bad revision 'origin/main'");
+    expect(output).not.toContain("BLOCKING");
+  });
+});
+
+describe("mutation gate defaults", () => {
+  it("pins the default report path and base branch", async () => {
+    const { MUTATION_REPORT_PATH, DEFAULT_BASE } = await import("@/scripts/mutation-diff.mjs");
+
+    expect(MUTATION_REPORT_PATH).toBe("reports/mutation/mutation.json");
+    expect(DEFAULT_BASE).toBe("origin/main");
+  });
+
+  it("readMutationReport reads a valid report from disk", async () => {
+    const { readMutationReport } = await import("@/scripts/mutation-diff.mjs");
+    const dir = mkdtempSync(path.join(tmpdir(), "stride-valid-report-"));
+    const reportPath = path.join(dir, "mutation.json");
+    const report = { files: { "lib/foo.ts": { mutants: [] } } };
+    writeFileSync(reportPath, JSON.stringify(report), "utf8");
+
+    try {
+      expect(readMutationReport(reportPath)).toEqual(report);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("readUnifiedDiff returns a string for a valid base", async () => {
+    const { readUnifiedDiff } = await import("@/scripts/mutation-diff.mjs");
+
+    expect(typeof readUnifiedDiff("HEAD")).toBe("string");
   });
 });

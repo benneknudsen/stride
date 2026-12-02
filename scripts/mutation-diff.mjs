@@ -11,8 +11,8 @@ import { fileURLToPath } from "node:url";
 
 const ELIGIBLE_DIRECTORIES = ["app", "components", "lib", "actions", "hooks"];
 const ELIGIBLE_EXTENSIONS = [".ts", ".tsx"];
-const DEFAULT_BASE = "origin/main";
-const MUTATION_REPORT_PATH = "reports/mutation/mutation.json";
+export const DEFAULT_BASE = "origin/main";
+export const MUTATION_REPORT_PATH = "reports/mutation/mutation.json";
 
 // A survivor only proves the new code is untested when it could hide a real
 // behaviour change. These mutators rewrite control flow or boolean logic, so a
@@ -196,15 +196,22 @@ export function formatMutationSummary({ survivors, relevant }) {
   return lines.join("\n");
 }
 
+function errorReason(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
+ * A successful Stryker run always writes the json report. If the report is
+ * missing or corrupt the gate has no input, so it must throw instead of
+ * pretending there were zero survivors.
  * @param {string} reportPath
  * @returns {{ files: Record<string, { mutants?: Array<object> }> }}
  */
 export function readMutationReport(reportPath = MUTATION_REPORT_PATH) {
   try {
     return JSON.parse(readFileSync(reportPath, "utf8"));
-  } catch {
-    return { files: {} };
+  } catch (error) {
+    throw new Error(`mutation report unreadable: ${reportPath} — ${errorReason(error)}`);
   }
 }
 
@@ -379,18 +386,46 @@ export async function runMutationTesting({
   });
 
   const strykerExitCode = result?.status ?? 1;
-  const survivorsReport = report ?? readReport(reportPath);
-  const changedLineMap =
-    changedLines ??
-    (countSurvivors(survivorsReport) > 0 ? parseChangedLines(readDiff(base)) : new Map());
+
+  // A failed Stryker run keeps its own code, and its conclusion must never be
+  // drawn from a report a previous run left behind. Do not even read it.
+  if (strykerExitCode !== 0) {
+    log(`mutation run failed: stryker exited with code ${strykerExitCode}`);
+    return { files: eligible, exitCode: strykerExitCode, command };
+  }
+
+  let survivorsReport;
+  try {
+    survivorsReport = report ?? readReport(reportPath);
+  } catch (error) {
+    const reason = errorReason(error);
+    const message = reason.startsWith("mutation report unreadable:")
+      ? reason
+      : `mutation report unreadable: ${reportPath} — ${reason}`;
+    log(message);
+    return { files: eligible, exitCode: 1, command };
+  }
+
+  let changedLineMap = changedLines;
+  if (changedLineMap === undefined) {
+    if (countSurvivors(survivorsReport) > 0) {
+      try {
+        changedLineMap = parseChangedLines(readDiff(base));
+      } catch (error) {
+        log(`mutation diff unreadable: git diff -U0 ${base} — ${errorReason(error)}`);
+        return { files: eligible, exitCode: 1, command };
+      }
+    } else {
+      changedLineMap = new Map();
+    }
+  }
+
   const evaluation = evaluateSurvivors({ report: survivorsReport, changedLines: changedLineMap });
   log(formatMutationSummary(evaluation));
 
   // A survivor only changes the exit code when it sits on a line this diff
-  // changed and belongs to the high-signal set. A failed Stryker run keeps its
-  // own code, as before.
-  const exitCode = strykerExitCode === 0 ? evaluation.exitCode : strykerExitCode;
-  return { files: eligible, exitCode, command };
+  // changed and belongs to the high-signal set.
+  return { files: eligible, exitCode: evaluation.exitCode, command };
 }
 
 async function main(argv) {
