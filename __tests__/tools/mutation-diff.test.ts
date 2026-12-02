@@ -621,6 +621,131 @@ describe("mutation gate input integrity", () => {
   });
 });
 
+describe("runMutationTesting untracked file mutation gate", () => {
+  it("blocks a high-signal survivor on line 1 of a new untracked file", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 0 }));
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: [],
+      untrackedFiles: ["lib/new-file.ts"],
+      report: buildReport([{ file: "lib/new-file.ts", line: 1, mutatorName: "EqualityOperator" }]),
+      readNewFileLineCount: () => 5,
+      readDiff: () => "",
+      runner,
+      log,
+    });
+
+    expect(result.exitCode).toBe(1);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("lib/new-file.ts:1 — EqualityOperator BLOCKING");
+  });
+
+  it("treats a survivor outside the new file's line range as informational", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 0 }));
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: [],
+      untrackedFiles: ["lib/new-file.ts"],
+      report: buildReport([{ file: "lib/new-file.ts", line: 6, mutatorName: "EqualityOperator" }]),
+      readNewFileLineCount: () => 5,
+      readDiff: () => "",
+      runner,
+      log,
+    });
+
+    expect(result.exitCode).toBe(0);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("lib/new-file.ts:6 — EqualityOperator informational");
+    expect(output).not.toContain("BLOCKING");
+  });
+
+  it("exits 1 and names the file when an untracked file cannot be read", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 0 }));
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: [],
+      untrackedFiles: ["lib/new-file.ts"],
+      report: buildReport([{ file: "lib/new-file.ts", line: 1, mutatorName: "EqualityOperator" }]),
+      readNewFileLineCount: () => {
+        throw new Error("untracked file unreadable: lib/new-file.ts — ENOENT");
+      },
+      readDiff: () => "",
+      runner,
+      log,
+    });
+
+    expect(result.exitCode).toBe(1);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("mutation diff unreadable");
+    expect(output).toContain("lib/new-file.ts");
+    expect(output).not.toContain("git diff -U0");
+    expect(output).not.toContain("BLOCKING");
+  });
+});
+
+describe("runMutationTesting real git diff failure", () => {
+  it("exits 1 with a log line instead of throwing when the real reader fails", async () => {
+    const { runMutationTesting } = await import("@/scripts/mutation-diff.mjs");
+    const runner = vi.fn(() => ({ status: 0 }));
+    const log = vi.fn();
+
+    const result = await runMutationTesting({
+      files: ["lib/foo.ts"],
+      base: "origin/does-not-exist",
+      report: buildReport([{ line: 1, mutatorName: "EqualityOperator" }]),
+      runner,
+      log,
+    });
+
+    expect(result.exitCode).toBe(1);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("mutation diff unreadable");
+    expect(output).toContain("origin/does-not-exist");
+    expect(output).not.toContain("BLOCKING");
+  });
+});
+
+describe("readFileLineCount", () => {
+  it("counts every line when the file does not end with a newline", async () => {
+    const { readFileLineCount } = await import("@/scripts/mutation-diff.mjs");
+    const dir = mkdtempSync(path.join(tmpdir(), "stride-line-count-"));
+    const filePath = path.join(dir, "new.ts");
+    writeFileSync(filePath, "const a = 1;\nconst b = 2;\nconst c = 3;", "utf8");
+
+    try {
+      expect(readFileLineCount(filePath)).toBe(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("throws an error that names the file when the path cannot be read", async () => {
+    const { readFileLineCount } = await import("@/scripts/mutation-diff.mjs");
+    const missing = path.join(tmpdir(), "stride-missing-new-file-does-not-exist.ts");
+
+    expect(() => readFileLineCount(missing)).toThrow("untracked file unreadable");
+    expect(() => readFileLineCount(missing)).toThrow(missing);
+  });
+});
+
+describe("newFileIntervals", () => {
+  it("maps each untracked file to a whole-file interval using the injected line count", async () => {
+    const { newFileIntervals } = await import("@/scripts/mutation-diff.mjs");
+    const lineCountOf = vi.fn(() => 5);
+
+    const intervals = newFileIntervals(["./lib/new-file.ts"], lineCountOf);
+
+    expect(intervals.get("lib/new-file.ts")).toEqual([[1, 5]]);
+    expect(lineCountOf).toHaveBeenCalledWith("lib/new-file.ts");
+  });
+});
+
 describe("mutation gate defaults", () => {
   it("pins the default report path and base branch", async () => {
     const { MUTATION_REPORT_PATH, DEFAULT_BASE } = await import("@/scripts/mutation-diff.mjs");

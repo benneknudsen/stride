@@ -105,6 +105,42 @@ export function parseChangedLines(diffText) {
   return changedLines;
 }
 
+/**
+ * A new file has no diff hunks, so mutating it would otherwise never produce a
+ * relevant interval. Treat the whole file as changed by reading its line count
+ * from disk — no intent-to-add, so the git index stays untouched.
+ * @param {string} filePath
+ * @returns {number}
+ */
+export function readFileLineCount(filePath) {
+  let content;
+  try {
+    content = readFileSync(filePath, "utf8");
+  } catch (error) {
+    throw new Error(`untracked file unreadable: ${filePath} — ${errorReason(error)}`);
+  }
+  const lines = content.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines.length;
+}
+
+/**
+ * Turn untracked files into whole-file changed intervals `[1, lineCount]`.
+ * @param {string[]} files
+ * @param {(filePath: string) => number} lineCountOf
+ * @returns {Map<string, Array<[number, number]>>}
+ */
+export function newFileIntervals(files, lineCountOf) {
+  /** @type {Map<string, Array<[number, number]>>} */
+  const intervals = new Map();
+  for (const file of files) {
+    const normalized = normalizeFilePath(file);
+    if (normalized.length === 0) continue;
+    intervals.set(normalized, [[1, lineCountOf(normalized)]]);
+  }
+  return intervals;
+}
+
 function intervalsFor(changedLines, file) {
   if (!changedLines) return undefined;
   return changedLines instanceof Map ? changedLines.get(file) : changedLines[file];
@@ -299,6 +335,7 @@ export function killProcessGroup(pid, kill = (target, signal) => process.kill(ta
  * @param {Map<string, Array<[number, number]>> | Record<string, Array<[number, number]>>} [options.changedLines] Precomputed changed lines (tests inject this).
  * @param {(reportPath: string) => { files?: Record<string, { mutants?: Array<object> }> }} [options.readReport]
  * @param {(base: string) => string} [options.readDiff]
+ * @param {(filePath: string) => number} [options.readNewFileLineCount]
  * @returns {Promise<{ files: string[], exitCode: number, command: string | null }>}
  */
 export async function runMutationTesting({
@@ -317,6 +354,7 @@ export async function runMutationTesting({
   changedLines,
   readReport = readMutationReport,
   readDiff = readUnifiedDiff,
+  readNewFileLineCount = readFileLineCount,
 } = {}) {
   const changedFiles = files ?? readGitDiff(base);
   // When tests inject the diff list they own the whole selection, so only reach
@@ -413,6 +451,18 @@ export async function runMutationTesting({
         changedLineMap = parseChangedLines(readDiff(base));
       } catch (error) {
         log(`mutation diff unreadable: git diff -U0 ${base} — ${errorReason(error)}`);
+        return { files: eligible, exitCode: 1, command };
+      }
+      try {
+        for (const [file, intervals] of newFileIntervals(
+          selectMutationFiles(newFiles),
+          readNewFileLineCount
+        )) {
+          const existing = changedLineMap.get(file) ?? [];
+          changedLineMap.set(file, [...existing, ...intervals]);
+        }
+      } catch (error) {
+        log(`mutation diff unreadable: ${errorReason(error)}`);
         return { files: eligible, exitCode: 1, command };
       }
     } else {
