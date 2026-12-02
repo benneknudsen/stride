@@ -193,6 +193,11 @@ function AccountMenu({
   // brief pointer slip between chip and menu doesn't snap it shut.
   const [menuOpen, setMenuOpen] = useState(false);
   const menuTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // #369: an image that fails to load at runtime (dead CDN host, 404) must fall
+  // back to the initial circle, not leave a broken-image icon. Track *which*
+  // URL failed, not just that one did — a new login's avatar gets a new URL and
+  // must not stay stuck on the initial.
+  const [failedImage, setFailedImage] = useState<string | null>(null);
 
   const openMenu = useCallback(() => {
     if (menuTimerRef.current) clearTimeout(menuTimerRef.current);
@@ -255,13 +260,14 @@ function AccountMenu({
         <span className="hidden font-cg-mono text-[11px] tracking-[0.12em] text-ink sm:inline">
           {userName.toUpperCase()}
         </span>
-        {userImage ? (
+        {userImage && failedImage !== userImage ? (
           <Image
             src={userImage}
             alt={userName}
             width={32}
             height={32}
             className="size-8 flex-none rounded-full object-cover ring-1 ring-white/70"
+            onError={() => setFailedImage(userImage)}
           />
         ) : (
           <span className="flex size-8 flex-none items-center justify-center rounded-full bg-cobalt text-[12px] font-semibold text-silver">

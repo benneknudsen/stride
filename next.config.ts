@@ -31,16 +31,22 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   images: {
     // Strava athlete avatars (session.user.image, #187). Strava serves the
-    // profile image from its CloudFront CDN (dgtbsa32eaptv.cloudfront.net) and,
+    // profile image from its CloudFront CDN (dgalywyr863hv.cloudfront.net) and,
     // for athletes who linked Facebook, from graph.facebook.com; older accounts
     // still surface *.strava.com URLs.
+    //
+    // #369: the host is verified two ways — `dig +short dgalywyr863hv.cloudfront.net`
+    // resolves to a real address, and public Strava profiles use
+    // `https://dgalywyr863hv.cloudfront.net/pictures/athletes/<id>/<pid>/<n>/medium.jpg`.
+    // The old `dgtbsa32eaptv.cloudfront.net` had no A-record, so every request
+    // through the optimizer failed.
     //
     // #358: the host is listed by name, not as a `*.cloudfront.net` wildcard.
     // /_next/image is same-origin and the CSP allows `'self'`, so a wildcard
     // would turn the optimizer into a proxy for every CloudFront distribution.
     // Keep it concrete; do not reintroduce a wildcard.
     remotePatterns: [
-      { protocol: "https", hostname: "dgtbsa32eaptv.cloudfront.net" },
+      { protocol: "https", hostname: "dgalywyr863hv.cloudfront.net" },
       { protocol: "https", hostname: "*.strava.com" },
       { protocol: "https", hostname: "graph.facebook.com" },
     ],
