@@ -20,7 +20,13 @@ export const metadata: Metadata = {
   title: "Stride — Running Coach",
   description: "Visualize your running data and follow a plan built from it",
   icons: {
-    icon: "/app-icon.svg",
+    icon: [
+      { url: "/app-icon.svg", type: "image/svg+xml" },
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    shortcut: "/app-icon.svg",
+    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
   },
   // The card image itself comes from app/opengraph-image.tsx — Next wires it
   // into og:image and twitter:image automatically.

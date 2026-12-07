@@ -7,6 +7,8 @@
     </linearGradient>
   </defs>
   <rect width="1024" height="1024" rx="290" fill="url(#bg)"></rect>
+  <ellipse cx="512" cy="150" rx="440" ry="210" fill="#FFFFFF" fill-opacity="0.12"></ellipse>
+  <rect width="1024" height="1024" rx="290" fill="none" stroke="#E9EAE5" stroke-opacity="0.16" stroke-width="6"></rect>
   <g transform="translate(212,212) scale(6)">
     <circle cx="74" cy="17" r="11" fill="#EE2418"></circle>
     <path d="M66 32 L44 50 L60 62 L40 88" stroke="#E9EAE5" stroke-width="13" stroke-linecap="round" stroke-linejoin="round" fill="none"></path>
