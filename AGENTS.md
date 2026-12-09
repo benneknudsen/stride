@@ -32,8 +32,18 @@ npm run format       # biome format --write .
 npm run db:generate  # drizzle-kit generate
 npm run db:migrate   # drizzle-kit migrate
 npm test             # vitest run
-npm run test:e2e     # playwright test  (real e2e now exists — 4 .spec.ts files)
+npm run test:e2e     # playwright test  (4 specs in the main project; the a11y spec runs in its own project via npm run test:a11y)
 ```
+
+## PR-port (the gate that actually runs)
+
+Merges go through `~/.hermes/bin/pr_merge.sh` (config: `~/.hermes/state/pr_gate.json`). The stride port verifies the pushed commit in a clean worktree with:
+`npm ci` → `npm run check` (biome) → `npx tsc --noEmit` → `npm test -- --run`.
+
+- **`npm run build` is deliberately NOT in the port**: `scripts/migrate.mjs` skips gracefully without `POSTGRES_URL`, but `next build` fails in a clean clone without `.env.local` ("Failed to collect page data for /api/strava/sync", measured 2026-12-09). Run the build locally with env before shipping UI changes.
+- Invariants the port checks mechanically: no AI-provider package in `package.json`, and the #292-deleted files (`lib/ai/provider.ts`, `lib/ai/harmony.ts`, `lib/ai/coach-tools.ts`, `actions/chat.ts`, `lib/cobalt/chat-markdown.ts`, `types/chat.ts`, `app/api/ai/chat/`, `ChatPanel.tsx`) stay absent.
+- Never push `main`; commit with the GitHub noreply identity.
+
 Linter/formatter is **Biome 2.5** (not ESLint). Config: `biome.json` — 2-space indent, 100 line width, double quotes, organizeImports on, tailwindDirectives allowed. There is no `pnpm`; use `npm` and `node_modules/.bin` directly (`export PATH="$PWD/node_modules/.bin:$PATH"`).
 
 ## Code conventions
