@@ -51,9 +51,9 @@ yarn-error.log*
 # vercel
 .vercel
 
-# claude code (keep agents, ignore sessions/cache)
-.claude/*
-!.claude/agents/
+# claude code (local-only tooling; agents were removed from git 2026-12-09 —
+# recoverable from history — because Claude Code is not part of the toolchain)
+.claude/
 
 # typescript
 *.tsbuildinfo
